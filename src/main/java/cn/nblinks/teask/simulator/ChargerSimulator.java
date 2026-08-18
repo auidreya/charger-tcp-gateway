@@ -5,12 +5,16 @@ import cn.nblinks.iot.constants.CMD;
 import cn.nblinks.iot.dataform.BaseMessageForm;
 import cn.nblinks.iot.dataform.SendMessageForm;
 import cn.nblinks.iot.utils.ByteUtil;
+import cn.nblinks.teask.constants.Status;
 
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -30,7 +34,7 @@ public final class ChargerSimulator {
     private final int deviceId;
     private final String host;
     private final int port;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService worker = Executors.newCachedThreadPool();
 
     private OutputStream out;
     private volatile int serial = 0;
@@ -112,15 +116,46 @@ public final class ChargerSimulator {
                 int slotNo    = ByteUtil.hexStr2Int(form.getData().substring(18, 20));
                 int money     = ByteUtil.hexStr2Int(form.getData().substring(22, 26));
                 System.out.printf("[sim] START received: slot=%d budget=%d flowNo=%s%n", slotNo, money, flowNo);
-                worker.submit(() -> runChargeSession(flowNo, slotNo, money));
+
+                Session session = new Session(flowNo, money);
+                
+                Future<?> workerFuture = worker.submit(() -> runChargeSession(slotNo, session));
+
+                session.setStatus(Status.CHARGING);
+                session.setWorker(workerFuture);
+
                 break;
             }
 
             case CMD.SND_0x14_STOP_CHARGE: {
                 int slotNo = ByteUtil.hexStr2Int(form.getData().substring(0, 2));
-                System.out.println("[sim] STOP received for slot " + slotNo);
-                // A real device would end the active order; emit a completion.
-                worker.submit(() -> sendOrderEnd(lastFlowNo, slotNo, lastBudget, lastBudget / 2));
+
+                Session sessionToStop = sessions.get(slotNo);
+
+                if (sessionToStop == null
+                    || !sessionToStop.getStatus().equals(Status.CHARGING)) {
+
+                    System.out.println(
+                        "[sim] STOP ignored - no active charging session for slot " + slotNo);
+                } else {
+                    sessionToStop.setStatus(Status.STOPPED);
+
+                    System.out.println("[sim] STOP received for slot " + slotNo);
+
+                    // A real device would end the active order; emit a completion.
+                    worker.submit(() -> sendOrderEnd(
+                        sessionToStop.getFlowNo(),
+                        slotNo,
+                        sessionToStop.getBudget(),
+                        sessionToStop.getBudget() / 2
+                    ));
+
+                    // Stop the execution of the worker of the session to stop.
+                    sessionToStop.stopSession();
+
+                    sessions.remove(slotNo);
+                }
+
                 break;
             }
 
@@ -131,24 +166,38 @@ public final class ChargerSimulator {
 
     // ── charge session simulation ─────────────────────────────────────────────
 
-    private volatile String lastFlowNo = "000000000000000000";
-    private volatile int lastBudget = 0;
+    private final Map<Integer, Session> sessions = new ConcurrentHashMap<>();
 
-    private void runChargeSession(String flowNo, int slotNo, int budget) {
+    private static final long CHARGE_DURATION_MS = 15_000;
+
+    private void runChargeSession(int slotNo, Session session) {
         try {
-            this.lastFlowNo = flowNo;
-            this.lastBudget = budget;
+            sessions.putIfAbsent(slotNo, session);
 
             // Confirm the socket energized.
-            sendFrame(CMD.REC_0x0D_START_CHARGE_REPORT, nextSerial(), buildStartReport(flowNo, slotNo, budget));
+            sendFrame(
+                CMD.REC_0x0D_START_CHARGE_REPORT,
+                nextSerial(),
+                buildStartReport(session.getFlowNo(), slotNo, session.getBudget())
+            );
+
             System.out.println("[sim] charging... (0x0D sent)");
 
             // Simulate a short charge, then the battery reaches full.
-            Thread.sleep(3000);
+            Thread.sleep(CHARGE_DURATION_MS);
 
-            int consumed = budget; // used the full budget in this simulated session
-            sendOrderEnd(flowNo, slotNo, budget, consumed);
-            System.out.println("[sim] battery full — order complete (0x11 sent, consumed=" + consumed + ")");
+            session.setStatus(Status.COMPLETED);
+
+            int consumed = session.getBudget(); // used the full budget in this simulated session
+            sendOrderEnd(session.getFlowNo(), slotNo, session.getBudget(), consumed);
+
+            System.out.println(
+                "[sim] battery full — order complete (0x11 sent, slot="
+                + slotNo
+                + ", consumed="
+                + consumed
+                + ")"
+            );
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
@@ -158,6 +207,8 @@ public final class ChargerSimulator {
 
     private void sendOrderEnd(String flowNo, int slotNo, int budget, int consumed) {
         try {
+            sessions.remove(slotNo);
+
             sendFrame(CMD.REC_0x11_ORDER_END_REPORT, nextSerial(),
                     buildOrderEnd(flowNo, slotNo, budget, consumed));
         } catch (Exception e) {
